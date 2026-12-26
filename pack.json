@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "pack": 1,
+  "minSeven": "1.0",
+  "maxSeven": "1.0",
+  "notes": "First update, to prove the whole path works.",
+  "texts": { "news": "Web updates are working." }
+}
