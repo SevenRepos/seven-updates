@@ -1,0 +1,6 @@
+# Only the update, its signature and the README belong here.
+*
+!.gitignore
+!README.md
+!pack.json
+!pack.sig
