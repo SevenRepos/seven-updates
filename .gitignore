@@ -1,6 +1,11 @@
-# Only the update, its signature and the README belong here.
+# Only the update, its signature, what signs it and the README belong here.
 *
 !.gitignore
 !README.md
 !pack.json
 !pack.sig
+!key.pub
+!check.py
+!.github/
+!.github/workflows/
+!.github/workflows/sign.yml

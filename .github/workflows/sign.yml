@@ -1,0 +1,105 @@
+name: Sign pack
+
+on:
+  push:
+    branches: [main]
+    paths: [pack.json]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sign-pack
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check, sign and publish pack.sig
+        shell: bash
+        env:
+          UPDATE_KEY_PEM: ${{ secrets.UPDATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          [ -n "${UPDATE_KEY_PEM:-}" ] || fail "The secret UPDATE_KEY_PEM is missing. Add it in Settings, Secrets and variables, Actions, then run this again."
+
+          umask 077
+          work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/sign.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          bad_key="The secret UPDATE_KEY_PEM is not a P-256 private key. Paste the whole secret key, from the BEGIN line to the END line."
+          # Only the letters between the BEGIN and END lines are used, so lost or changed line breaks do not matter.
+          printf '%s' "$UPDATE_KEY_PEM" | tr -d ' \t\r\n' \
+            | sed -e 's/^-----BEGIN[A-Z]*KEY-----//' -e 's/-----END[A-Z]*KEY-----$//' \
+            | base64 -d > "$work/key.der" 2>/dev/null || fail "$bad_key"
+          unset UPDATE_KEY_PEM
+          openssl pkey -inform DER -in "$work/key.der" -passin pass: -out "$work/key.pem" >/dev/null 2>&1 || fail "$bad_key"
+          openssl pkey -in "$work/key.pem" -pubout -outform DER -out "$work/pub.der" >/dev/null 2>&1 || fail "$bad_key"
+          p256=3059301306072a8648ce3d020106082a8648ce3d03010703420004
+          [ "$(head -c 27 "$work/pub.der" | od -An -v -tx1 | tr -d ' \n')" = "$p256" ] || fail "$bad_key"
+          openssl pkey -pubin -inform DER -in "$work/pub.der" -out "$work/pub.pem"
+          public=$(tail -c 65 "$work/pub.der" | base64 -w0)
+
+          verify() { openssl dgst -sha256 -verify "$1" -signature "$2" "$work/pack.json" >/dev/null 2>&1; }
+
+          # Each round starts from the newest main. The push only succeeds if main has not moved since,
+          # so pack.sig is never published beside a pack.json it was not made from.
+          for round in 1 2 3 4 5; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            git cat-file -e HEAD:pack.json 2>/dev/null || fail "There is no pack.json on main, so there is nothing to sign."
+            git show HEAD:pack.json > "$work/pack.json"
+
+            rm -f "$work/expected.pem"
+            if git cat-file -e HEAD:key.pub 2>/dev/null; then
+              expected=$(git show HEAD:key.pub | tr -d ' \t\r\n')
+              expected=${expected#UPDATE_KEY=}
+              [ "$public" = "$expected" ] || fail "Wrong key: the secret UPDATE_KEY_PEM does not belong to the public key in key.pub. Nothing was signed."
+              { printf '%b' "$(printf '%s' "${p256%04}" | sed 's/../\\x&/g')"; printf '%s' "$expected" | base64 -d; } > "$work/expected.der"
+              openssl pkey -pubin -inform DER -in "$work/expected.der" -out "$work/expected.pem" >/dev/null 2>&1 \
+                || fail "key.pub is not a valid public key."
+            fi
+
+            previous=()
+            last=$(git log -1 --diff-filter=AM --format=%H -- pack.sig)
+            if [ -n "$last" ] && git cat-file -e "$last:pack.json" 2>/dev/null; then
+              git show "$last:pack.json" > "$work/last.json"
+              if ! cmp -s "$work/pack.json" "$work/last.json"; then
+                previous=("$work/last.json")
+              elif git show HEAD:pack.sig > "$work/old.sig" 2>/dev/null && verify "$work/pub.pem" "$work/old.sig"; then
+                echo "This pack.json is already signed. Nothing to do."
+                exit 0
+              fi
+            fi
+
+            python3 -I check.py "$work/pack.json" "${previous[@]}" || fail "Nothing was signed. Phones keep the last good pack."
+
+            openssl dgst -sha256 -sign "$work/key.pem" -out "$work/pack.sig" "$work/pack.json"
+            verify "$work/pub.pem" "$work/pack.sig" || fail "The new signature did not verify. Nothing was published."
+            if [ -f "$work/expected.pem" ]; then
+              verify "$work/expected.pem" "$work/pack.sig" || fail "The new signature does not match key.pub. Nothing was published."
+            fi
+
+            rm -f pack.sig
+            cp "$work/pack.sig" pack.sig
+            git add -- pack.sig
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Sign pack.json"
+            if git push -q origin HEAD:main; then
+              echo "Signed and published."
+              exit 0
+            fi
+            echo "Could not push (main may have changed). Trying again with the newest files."
+            sleep "$round"
+          done
+          fail "pack.sig could not be pushed to main. Run this again; if it still fails, check that main is not a protected branch."
